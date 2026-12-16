@@ -1,11 +1,10 @@
-//! What the shim actually DOES with a migration in this proof of concept: it
-//! logs it.
+//! What a forward-only shim (no hub) does with a migration: it logs it.
 //!
-//! Because the proof of concept is non-destructive, classification has no
-//! observable effect on the wire. Every other test in this crate would pass
-//! just as well against a shim whose classifier was never called. This one
-//! captures the shim's own `tracing` output and asserts the verdicts, which is
-//! the only evidence that the intercept path ran.
+//! With no hub, classification has no observable effect on the wire, so the
+//! transparency tests would pass just as well against a shim whose classifier
+//! was never called. This one captures the shim's own `tracing` output and
+//! asserts the verdicts and what INFO must never carry. `divert.rs` and
+//! `divert_nym.rs` assert the diversion itself.
 //!
 //! It lives in its own file on purpose: the subscriber it installs is global,
 //! and Cargo gives each integration test file its own process, so nothing else
@@ -230,8 +229,9 @@ async fn the_shim_logs_a_verdict_for_every_send_transaction() {
     send_tx(&mut sender, shim, V6_IRONWOOD_ONLY).await;
     send_tx(&mut sender, shim, V6_TRANSPARENT_ONLY).await;
     send_tx(&mut sender, shim, &[0xff; 64]).await;
-    // The two a shim with a hub refuses: a retired format that would have been
-    // diverted, and a consensus branch the build does not know.
+    // Two more a shim with a hub refuses, beside the junk above: a retired
+    // format that would have been diverted, and a consensus branch the build
+    // does not know.
     send_tx(&mut sender, shim, MAINNET_V4_SPEND).await;
     send_tx(&mut sender, shim, &v5_on_an_unknown_branch()).await;
     // A migration sent with a method the shim used to ignore. The tonic server
@@ -270,24 +270,23 @@ async fn the_shim_logs_a_verdict_for_every_send_transaction() {
     assert!(log.contains("class=\"passthrough\""), "log was:\n{log}");
     // 64 bytes of 0xff wrapped in a valid RawTransaction: the wrapper decodes,
     // the transaction inside does not, so the CLASSIFIER calls it unparseable
-    // (fail-safe for privacy: treated as a migration). Not a Failsafe, which is
-    // reserved for a body the intercept could not even unwrap.
+    // (fail-safe for privacy: never forwarded with a hub). Not a Failsafe, which
+    // is reserved for a body the intercept could not even unwrap.
     assert!(log.contains("class=\"unparseable\""), "log was:\n{log}");
 
-    // 2. Six of the nine would be diverted in production: four transactions
-    //    carrying Orchard actions, the V6 transparent-only spend, and the
-    //    unreadable body. The other three would not: the pass-through is
-    //    forwarded, and a shim with a hub refuses the retired V4 spend and the
-    //    unknown branch. The line must not claim a diversion that does not
-    //    happen.
+    // 2. Five of the nine would be diverted in production: four transactions
+    //    carrying Orchard actions and the V6 transparent-only spend. The other
+    //    four would not: the pass-through is forwarded, and a shim with a hub
+    //    refuses the unreadable body, the retired V4 spend and the unknown
+    //    branch. The line must not claim a diversion that does not happen.
     assert_eq!(
         log.matches("diverted_in_production=true").count(),
-        6,
+        5,
         "log was:\n{log}"
     );
     assert_eq!(
         log.matches("diverted_in_production=false").count(),
-        3,
+        4,
         "log was:\n{log}"
     );
 

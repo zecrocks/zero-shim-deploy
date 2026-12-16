@@ -2,11 +2,12 @@
 //!
 //! **`SendTransaction`** is buffered, the 5-byte gRPC length prefix stripped, the
 //! `RawTransaction` decoded, and its `data` field handed to [`crate::classify`].
-//! An Orchard-touching transaction is DIVERTED to the hub (never dialling the
+//! A transaction the classifier marks is DIVERTED to the hub (never dialling the
 //! operator), and the wallet gets a synthesized `SendResponse` carrying the hub's
-//! txid, indistinguishable from a real indexer's reply. A pass-through, or a
-//! migration when no hub is configured, is replayed to the operator's indexer
-//! unchanged.
+//! txid, as a real indexer's reply does. A marked V1 to V4 transaction, a V1 to
+//! V4 transaction that carries Sapling data, and unparseable bytes are REFUSED
+//! first and reach neither. Any other pass-through, or any verdict when no hub
+//! is configured, is replayed to the operator unchanged.
 //!
 //! **`GetTransaction`**, when a hub is configured, is answered by the hub (from
 //! its queue, or its own indexer), never by the operator's. The shim keeps NO
@@ -52,10 +53,10 @@ use crate::proxy::{
 };
 use crate::BoxError;
 
-/// The context that turns the classifying proof of concept into a diverting
+/// The context that turns a classifying, forward-only shim into a diverting
 /// shim: just where to send migrations and look them back up. Present only when
-/// `--hub` is configured; absent means forward-only, the merged proof-of-concept
-/// behaviour.
+/// `--hub` or `--hub-nym` is configured; absent means forward-only, the
+/// proof-of-concept behaviour.
 ///
 /// Deliberately holds NO state about what it diverted. A stateless shim survives
 /// a restart and can run as more than one instance without a follow-up query
@@ -364,9 +365,29 @@ pub(crate) async fn send_transaction(
         if !REPORTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
             tracing::warn!(
                 target: "zis::classify",
-                "UNRECOGNISED CONSENSUS BRANCH: a transaction names a consensus branch this build does not know. With a hub it is refused, without one it is forwarded. If a network upgrade is live, every V5 and V6 transaction on its branch is one of these: redeploy against a zebra that knows the branch. Reported once per process"
+                "UNRECOGNISED CONSENSUS BRANCH: a transaction names a consensus branch this build does not know. With a hub it is refused, without one it is forwarded. If a network upgrade is live, every V5, V6 and V7 transaction on its branch is one of these: redeploy against a zebra that knows the branch. Reported once per process"
             );
         }
+    }
+
+    // A format NU7 retired can never be mined. With a hub, refuse one the
+    // classifier would divert, and also one that carries Sapling data but
+    // missed its lane: that verdict is PassThrough, and forwarding it hands
+    // the operator the bytes. No node accepts either. Without a hub, both
+    // still forward. Reported once: a line per refusal would tell the parent
+    // host which connection sent one.
+    if diversion.is_some()
+        && inspection.is_retired_version()
+        && (inspection.treat_as_migration() || inspection.has_sapling_data())
+    {
+        static REPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !REPORTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::warn!(
+                target: "zis::classify",
+                "RETIRED FORMAT: refused a V1 to V4 transaction, since no node accepts one after NU7. This is one the classifier would divert, or one with Sapling data that missed its lane. Reported once per process"
+            );
+        }
+        return Ok(grpc_send_response(-1, RETIRED_VERSION));
     }
 
     // A migration bound for the hub is diverted here, and ONLY here does the
@@ -375,29 +396,9 @@ pub(crate) async fn send_transaction(
     // is configured. Moving the dial out of `handle` is what makes that true.
     if inspection.treat_as_migration() {
         if let Some(diversion) = diversion {
-            // A format NU7 retired can never be mined. The hub would hold it
-            // for a flush window and drop it, after this shim had told the
-            // wallet it was sent. Forwarding is no better: a transparent-only
-            // spend names the transaction it spends, which is why it is
-            // diverted at all. So the wallet gets the refusal a node would
-            // give, and neither the hub nor the operator sees the bytes.
-            //
-            // Reported once, like the unknown branch above: a line per refusal
-            // would tell the parent host which connection sent one.
-            if inspection.is_retired_version() {
-                static REPORTED: std::sync::atomic::AtomicBool =
-                    std::sync::atomic::AtomicBool::new(false);
-                if !REPORTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                    tracing::warn!(
-                        target: "zis::classify",
-                        "RETIRED FORMAT: a V1 to V4 transaction that would have been diverted was refused, since no node accepts one after NU7. Reported once per process"
-                    );
-                }
-                return Ok(grpc_send_response(-1, RETIRED_VERSION));
-            }
             // A consensus branch this build does not know. If the bytes are
             // wrong, no node takes them. If a network upgrade is live and this
-            // build predates it, every V5 and V6 transaction on the new branch
+            // build predates it, every V5, V6 and V7 transaction on the new branch
             // looks like this one, ordinary payments included, and this shim
             // would divert them all (Hornby review, 2026-08-19). The ordinary
             // ones land in the hub's unverified lane, 16 entries a flush
@@ -407,6 +408,20 @@ pub(crate) async fn send_transaction(
             // act on. Reported once, above.
             if inspection.is_unrecognised_branch() {
                 return Ok(grpc_send_response(-1, UNKNOWN_BRANCH));
+            }
+            // A zero-length transaction gets its own status, in `divert`.
+            let empty = tx_data.as_ref().is_some_and(Bytes::is_empty);
+            // Any other bytes that do not parse. No node accepts a transaction
+            // its own parser rejects, so diverting these only published junk
+            // through the hub's unverified lane, and the wallet was told "sent"
+            // for bytes that never could be. Forwarding stays out: the shim
+            // never hands the operator bytes it could not read. So the wallet
+            // gets the refusal a node would give, and neither the hub nor the
+            // operator sees the bytes. This replaces REVIEW #5 for the shim:
+            // since the shim fails closed (#11), a refusal costs availability
+            // and leaks nothing.
+            if inspection.is_unparseable() && !empty {
+                return Ok(grpc_send_response(-1, UNPARSEABLE));
             }
             return divert(&diversion, tx_data).await;
         }
@@ -459,10 +474,8 @@ async fn divert(
     // full (Hornby review, 2026-08-19).
     //
     // A wallet never sends a zero-length transaction, so refusing costs nothing
-    // real. This does NOT weaken REVIEW #5: an unparseable payload with actual
-    // bytes that reaches here is still diverted and published, because the
-    // shim diverted it for the same reason it could not read it and the node
-    // is the authority on validity. Zero bytes carry no such claim.
+    // real. An unparseable payload with actual bytes never reaches here:
+    // `send_transaction` refuses it with a `SendResponse` error.
     if tx_data.is_empty() {
         tracing::warn!(
             target: "zis::classify",
@@ -533,8 +546,9 @@ async fn divert(
     }
 }
 
-/// What a wallet is told when it sends a V1 to V4 transaction that would have
-/// been diverted. `error_code` -1, as for a hub refusal.
+/// What a wallet is told, when a hub is configured, for a V1 to V4 transaction
+/// the classifier would divert, or a V1 to V4 transaction with Sapling data.
+/// `error_code` -1, as for a hub refusal.
 const RETIRED_VERSION: &str =
     "zero-indexer-shim: transaction versions before 5 are not valid since NU7 (ZIP 2003)";
 
@@ -543,6 +557,11 @@ const RETIRED_VERSION: &str =
 /// hub refusal.
 const UNKNOWN_BRANCH: &str =
     "zero-indexer-shim: this server does not know the transaction's consensus branch ID";
+
+/// What a wallet is told when it sends bytes that do not parse as a Zcash
+/// transaction on a known branch and a hub is configured. `error_code` -1, as
+/// for a hub refusal.
+const UNPARSEABLE: &str = "zero-indexer-shim: the transaction bytes do not parse";
 
 /// A synthesized unary `SendTransaction` response: the framed `SendResponse`
 /// message with a `grpc-status: 0` trailer, the exact shape a real indexer's
@@ -793,7 +812,7 @@ fn grpc_unary(message: &[u8]) -> Response<ProxyBody> {
     resp
 }
 
-/// The one case the proof of concept refuses to forward, split by cause.
+/// A `SendTransaction` body read that failed, refused in every mode, by cause.
 ///
 /// A body read fails for three different reasons, and telling an operator the
 /// wrong one costs them an afternoon: the body really did exceed
@@ -870,7 +889,7 @@ impl Inspection {
     }
 
     /// The routing decision. `true` means "do not hand this to the backing
-    /// indexer" (in production: divert to the hub). The proof of concept
+    /// indexer": with a hub, divert or refuse it. A forward-only shim (no hub)
     /// forwards regardless and only logs this.
     fn treat_as_migration(&self) -> bool {
         match self {
@@ -883,6 +902,19 @@ impl Inspection {
         }
     }
 
+    /// True when the transaction bytes reached the classifier and did not
+    /// parse as one transaction that occupies every byte. A transaction
+    /// followed by more bytes qualifies: a retired format with one extra byte
+    /// would otherwise skip the version check and reach the hub. A `Failsafe`
+    /// never qualifies: its body never yielded transaction bytes, and `divert`
+    /// fails it closed.
+    fn is_unparseable(&self) -> bool {
+        match self {
+            Inspection::Classified(evidence) => evidence.class == Class::Unparseable,
+            Inspection::Failsafe { .. } => false,
+        }
+    }
+
     /// True for a V1 to V4 transaction. ZIP 2003 retired V4 at NU7 and the
     /// older formats went before it, so no node accepts one. A body that did
     /// not parse has no version to judge and is `false`.
@@ -890,6 +922,17 @@ impl Inspection {
         match self {
             Inspection::Classified(evidence) => {
                 matches!(evidence.version.as_str(), "V1" | "V2" | "V3" | "V4")
+            }
+            Inspection::Failsafe { .. } => false,
+        }
+    }
+
+    /// Sapling shielded data. A bundle is non-empty, so spends or outputs
+    /// above zero is the presence check (`classify::is_sapling_touching`).
+    fn has_sapling_data(&self) -> bool {
+        match self {
+            Inspection::Classified(evidence) => {
+                evidence.sapling_spends > 0 || evidence.sapling_outputs > 0
             }
             Inspection::Failsafe { .. } => false,
         }
@@ -997,11 +1040,12 @@ fn inspect(headers: &HeaderMap, frame: &[u8]) -> (Inspection, Option<Bytes>) {
 /// them.
 fn log_verdict(inspection: &Inspection, frame: &[u8]) {
     // What a shim with a hub does with it. It diverts a migration, except the
-    // two kinds `send_transaction` refuses first, and the line must not claim
-    // a diversion that does not happen.
+    // kinds `send_transaction` refuses first, and the line must not claim a
+    // diversion that does not happen. An unknown branch is one kind of
+    // unparseable.
     let diverted_in_production = inspection.treat_as_migration()
         && !inspection.is_retired_version()
-        && !inspection.is_unrecognised_branch();
+        && !inspection.is_unparseable();
 
     match inspection {
         Inspection::Classified(evidence) => {

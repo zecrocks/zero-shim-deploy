@@ -4,10 +4,10 @@ serves:          zero.zec.rocks (TLS terminated in-enclave, ACME production)
 backend:         199.170.132.107:443 verified as na-jfk.metal.zec.rocks
 diversion:       ON -> hub 100.22.84.100:443 verified as hub.zcash.caution.co
 app source:      https://github.com/zecrocks/zero-shim-deploy
-source commit:   29192deab896fb36175f2da1163ccc61f7e31ef5
-expected binary: ce5eca65d4146cf3fb5fa021c1826d4320e22a26d624f18b97f14a7a5419dadd
+source commit:   15206e145c70f9e8ac7a57cd6a470ef6a037779e
+expected binary: a61634fa9df3940e0c50331503d8d65cfff6d1d8e81412335af8223be1b29ffd
 
 The binary inside this EIF should hash to the value above. Verify with:
   git clone https://github.com/ShieldedLabs/zero-indexer && cd zero-indexer
-  git checkout 29192deab896fb36175f2da1163ccc61f7e31ef5
+  git checkout 15206e145c70f9e8ac7a57cd6a470ef6a037779e
   sh shim/deploy/reproduce.sh
